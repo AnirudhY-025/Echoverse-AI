@@ -1,0 +1,288 @@
+// EchoVerse AI — core data model
+// Run: npx prisma migrate dev --name init
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────
+// Identity
+// ─────────────────────────────────────────────────────
+
+model User {
+  id        String    @id @default(uuid())
+  email     String    @unique
+  name      String?
+  createdAt DateTime  @default(now())
+  universes Universe[]
+}
+
+// ─────────────────────────────────────────────────────
+// Universe — the connected continuity graph a prompt lives in.
+// Every Story, Character and Episode belongs to exactly one Universe,
+// which is what lets a side character "years later" become a main hero
+// and still remember their previous life (Feature 2).
+// ─────────────────────────────────────────────────────
+
+model Universe {
+  id          String   @id @default(uuid())
+  title       String
+  originPrompt String  @db.Text
+  genre       String?
+  worldRules  Json?    // canonical lore / world rules the Story Architect must respect
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  owner       User      @relation(fields: [ownerId], references: [id])
+  ownerId     String
+
+  stories     Story[]
+  characters  Character[]
+  timelineEvents TimelineEvent[]
+  agentRuns   AgentRun[]
+}
+
+// ─────────────────────────────────────────────────────
+// Story — one production (a "season") inside a Universe.
+// ─────────────────────────────────────────────────────
+
+model Story {
+  id           String   @id @default(uuid())
+  title        String
+  logline      String?  @db.Text
+  status       StoryStatus @default(DRAFT)
+  storyArc     Json?    // structured beats produced by the Story Architect agent
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  universe     Universe @relation(fields: [universeId], references: [id])
+  universeId   String
+
+  episodes     Episode[]
+  characters   CharacterInStory[]
+  agentRuns    AgentRun[]
+}
+
+enum StoryStatus {
+  DRAFT
+  IN_PRODUCTION
+  REVIEW
+  PUBLISHED
+  ARCHIVED
+}
+
+// ─────────────────────────────────────────────────────
+// Episode — a single unit of the Story; holds screenplay + generated assets.
+// ─────────────────────────────────────────────────────
+
+model Episode {
+  id          String   @id @default(uuid())
+  number      Int
+  title       String
+  screenplay  Json?      // structured scene/dialogue output from the Dialogue Agent
+  audioUrl    String?    // narration mix produced by the Voice Director
+  musicCueIds String[]   @default([])
+  sfxCueIds   String[]   @default([])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  story       Story    @relation(fields: [storyId], references: [id])
+  storyId     String
+
+  timelineEvents TimelineEvent[]
+}
+
+// ─────────────────────────────────────────────────────
+// Character + Living Character Memory (Feature 1)
+// CharacterMemory rows are the append-only ledger of everything a
+// character has experienced — conversations, promises, betrayals —
+// so that when they resurface episodes/seasons later, agents can
+// retrieve their full continuity before generating new dialogue.
+// ─────────────────────────────────────────────────────
+
+model Character {
+  id           String   @id @default(uuid())
+  name         String
+  role         CharacterRole
+  personality  Json?      // traits, strengths, weaknesses, goals (Character Architect output)
+  voiceStyle   String?
+  embeddingRef String?    // pointer to vector store entry for semantic memory retrieval
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  universe     Universe @relation(fields: [universeId], references: [id])
+  universeId   String
+
+  memories     CharacterMemory[]
+  stories      CharacterInStory[]
+  relationshipsFrom CharacterRelationship[] @relation("RelationshipFrom")
+  relationshipsTo   CharacterRelationship[] @relation("RelationshipTo")
+}
+
+enum CharacterRole {
+  MAIN
+  SIDE
+  VILLAIN
+  NPC
+}
+
+model CharacterInStory {
+  id          String   @id @default(uuid())
+  character   Character @relation(fields: [characterId], references: [id])
+  characterId String
+  story       Story     @relation(fields: [storyId], references: [id])
+  storyId     String
+  arcSummary  String?  @db.Text
+
+  @@unique([characterId, storyId])
+}
+
+model CharacterMemory {
+  id          String       @id @default(uuid())
+  character   Character    @relation(fields: [characterId], references: [id])
+  characterId String
+  type        MemoryType
+  content     String       @db.Text
+  emotionalWeight Float?   // -1.0 (traumatic) .. 1.0 (joyful) — feeds the Story Genome engine
+  occurredAt  DateTime     @default(now()) // in-universe time, not wall-clock time
+  sourceEpisodeId String?
+
+  @@index([characterId, type])
+}
+
+enum MemoryType {
+  CONVERSATION
+  PROMISE
+  FRIENDSHIP
+  BETRAYAL
+  EMOTIONAL_EVENT
+  PREVIOUS_STORY
+}
+
+model CharacterRelationship {
+  id            String   @id @default(uuid())
+  from          Character @relation("RelationshipFrom", fields: [fromId], references: [id])
+  fromId        String
+  to            Character @relation("RelationshipTo", fields: [toId], references: [id])
+  toId          String
+  relationType  String   // e.g. "ally", "rival", "mentor", "betrayer"
+  strength      Float    @default(0.5) // 0..1
+
+  @@unique([fromId, toId, relationType])
+}
+
+// ─────────────────────────────────────────────────────
+// Timeline — powers the Story Time Machine (Feature 3).
+// Each TimelineEvent is a branchable node; "what if" edits create a
+// new branch rather than mutating history, so prior branches stay
+// intact for comparison.
+// ─────────────────────────────────────────────────────
+
+model TimelineEvent {
+  id           String   @id @default(uuid())
+  universe     Universe @relation(fields: [universeId], references: [id])
+  universeId   String
+  episode      Episode? @relation(fields: [episodeId], references: [id])
+  episodeId    String?
+  branchId      String   @default("main") // "main" or a generated branch id from a what-if edit
+  parentEventId String?  // event this one causally follows, within its branch
+  summary      String   @db.Text
+  order        Int
+
+  @@index([universeId, branchId])
+}
+
+// ─────────────────────────────────────────────────────
+// Agents — orchestration + observability (Agent Monitor).
+// AgentRun = one execution of one agent for one job.
+// AgentMessage = the actual inter-agent conversation log ("agents
+// critique each other, improve each other's work").
+// ─────────────────────────────────────────────────────
+
+model AgentRun {
+  id          String       @id @default(uuid())
+  agentType   AgentType
+  status      AgentRunStatus @default(QUEUED)
+  input       Json
+  output      Json?
+  error       String?      @db.Text
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  createdAt   DateTime     @default(now())
+
+  universe    Universe?    @relation(fields: [universeId], references: [id])
+  universeId  String?
+  story       Story?       @relation(fields: [storyId], references: [id])
+  storyId     String?
+
+  messages    AgentMessage[]
+
+  @@index([storyId, agentType])
+}
+
+enum AgentType {
+  CEO
+  STORY_ARCHITECT
+  CHARACTER_ARCHITECT
+  DIALOGUE
+  VOICE_DIRECTOR
+  MUSIC_DIRECTOR
+  SOUND_DESIGN
+  TRAILER_GENERATOR
+  STORY_GENOME
+  AUDIENCE_SIMULATOR
+}
+
+enum AgentRunStatus {
+  QUEUED
+  RUNNING
+  WAITING_ON_DEPENDENCY
+  CRITIQUING
+  REVISING
+  COMPLETED
+  FAILED
+}
+
+model AgentMessage {
+  id          String   @id @default(uuid())
+  run         AgentRun @relation(fields: [runId], references: [id])
+  runId       String
+  fromAgent   AgentType
+  toAgent     AgentType?   // null = broadcast to the CEO/orchestrator log
+  kind        AgentMessageKind
+  content     String   @db.Text
+  createdAt   DateTime @default(now())
+
+  @@index([runId, createdAt])
+}
+
+enum AgentMessageKind {
+  PROPOSAL
+  CRITIQUE
+  REVISION
+  APPROVAL
+  REJECTION
+  LOG
+}
+
+// ─────────────────────────────────────────────────────
+// Telemetry — for closing the feedback loop on AI predictions.
+// Tracks real-world reading behavior, drop-offs, and engagement.
+// ─────────────────────────────────────────────────────
+
+model TelemetryEvent {
+  id          String   @id @default(uuid())
+  userId      String?  
+  storyId     String
+  episodeId   String?
+  eventType   String   // "read_start", "read_complete", "drop_off", "chat_message", "branch_created"
+  metadata    Json?    
+  createdAt   DateTime @default(now())
+
+  @@index([storyId, eventType])
+}
